@@ -41,10 +41,11 @@ pub(super) fn drain(
 /// Write one queued event to the host.
 ///
 /// - `open`: the parameters whose gesture has been written as begun and not yet as ended, by
-///   hash, as the host has them -- a begin the host's list took opens one, an end it took closes
-///   it. `None` when the caller could not take the record: everything is then written as if no
-///   gesture were open, and nothing is recorded. Nothing here grows `open` past its capacity,
-///   so with room reserved for every parameter this never allocates.
+///   hash, as the host has them -- a begin the host's list took opens one (whichever event
+///   wrote it), an end it took closes it. `None` when the caller could not take the record:
+///   everything is then written as if no gesture were open, and nothing is recorded. Nothing
+///   here grows `open` past its capacity, so with room reserved for every parameter this never
+///   allocates.
 /// - `set_value(hash, plain value)`: sets the plugin's own parameter; called once, before
 ///   anything is written, for the two events that carry a value.
 /// - `push_gesture(hash, type)` and `push_value(hash, plain value)`: write a gesture begin or end
@@ -52,10 +53,13 @@ pub(super) fn drain(
 ///   the host's list, and say whether the list took it.
 ///
 /// An [`OutputParamEvent::GestureValue`] is written as a begin, the value and an end, in that
-/// order -- or as the value alone while a gesture on its parameter is open, so that no gesture
-/// is begun twice or ended by an end that is not its own. A gesture whose begin the list took is
-/// ended whatever became of its value; one whose begin the list refused is not ended (its value
-/// is still written, bare).
+/// order -- or as the value alone while a gesture on its parameter is open, so that it never
+/// begins a gesture the host already has as begun and never ends one with an end that is not
+/// its own. When the list took its begin, its end is written whatever became of its value; when
+/// the list refused its begin, no end is written (the value still is, bare). Should the list
+/// take its begin and refuse its end, the host is left with the gesture begun: it is recorded
+/// as open, like any other, so the parameter's next such events are values alone -- the end is
+/// not written again -- until an end for that parameter is taken.
 ///
 /// Returns whether the host's list took everything that was written.
 fn write(
@@ -96,12 +100,23 @@ fn write(
             clap_plain_value,
         } => {
             set_value(param_hash, clap_plain_value);
-            if open.is_some_and(|open| open.contains(&param_hash)) {
+            if open
+                .as_deref()
+                .is_some_and(|open| open.contains(&param_hash))
+            {
                 return push_value(param_hash, clap_plain_value);
             }
             let begun = push_gesture(param_hash, CLAP_EVENT_PARAM_GESTURE_BEGIN);
             let valued = push_value(param_hash, clap_plain_value);
             let ended = !begun || push_gesture(param_hash, CLAP_EVENT_PARAM_GESTURE_END);
+            // the list took the begin and refused the end: the host has this gesture open
+            if !ended
+                && let Some(open) = open
+                && !open.contains(&param_hash)
+                && open.len() < open.capacity()
+            {
+                open.push(param_hash);
+            }
             begun && valued && ended
         }
     }
@@ -329,7 +344,7 @@ mod tests {
     }
 
     #[test]
-    fn a_gesture_value_whose_end_is_refused_says_so() {
+    fn a_gesture_value_whose_end_is_refused_says_so_and_its_gesture_is_open_from_then_on() {
         let mut host = Host::new(4).refusing(&[2]);
         assert!(!host.write(gesture_value(X, 0.0)));
         assert_eq!(
@@ -340,6 +355,95 @@ mod tests {
                 Wrote::Value(X, 0.0)
             ]
         );
+        // the host took the begin and no end: it has X's gesture open, so the next change of X
+        // is the value alone -- no second begin -- however often it comes
+        for value in [1.0, 0.0] {
+            assert!(host.write(gesture_value(X, value)));
+            assert_eq!(
+                host.take(),
+                vec![Wrote::Set(X, value), Wrote::Value(X, value)],
+                "inside the gesture the refused end left open"
+            );
+        }
+        // another parameter is not touched by it
+        assert!(host.write(gesture_value(Y, 0.0)));
+        assert_eq!(host.take(), triple(Y, 0.0));
+        // an end the host takes (an editor's gesture on X ending) closes it: whole gestures again
+        assert!(host.write(end(X)));
+        host.take();
+        assert!(host.write(gesture_value(X, 0.0)));
+        assert_eq!(host.take(), triple(X, 0.0));
+    }
+
+    #[test]
+    fn only_a_begin_the_host_took_and_an_end_it_refused_leave_a_gesture_values_gesture_open() {
+        // the begin refused: nothing is begun at the host, so the next is a whole gesture
+        let mut host = Host::new(4).refusing(&[0]);
+        assert!(!host.write(gesture_value(X, 0.0)));
+        host.take();
+        assert!(host.write(gesture_value(X, 0.0)));
+        assert_eq!(host.take(), triple(X, 0.0));
+        // the value refused: the gesture was begun and ended, so the next is a whole gesture
+        let mut host = Host::new(4).refusing(&[1]);
+        assert!(!host.write(gesture_value(X, 0.0)));
+        host.take();
+        assert!(host.write(gesture_value(X, 0.0)));
+        assert_eq!(host.take(), triple(X, 0.0));
+    }
+
+    #[test]
+    fn a_gesture_left_open_by_a_refused_end_takes_one_place_in_the_record() {
+        // room for two: X's end refused twice over (pushes 2 and, in its second gesture after an
+        // editor's end closed the first, push 7), then Y's begun by an editor
+        let mut host = Host::new(2).refusing(&[2, 7]);
+        assert!(!host.write(gesture_value(X, 0.0))); // pushes 0, 1, 2
+        assert!(host.write(gesture_value(X, 0.0))); // push 3: the value alone
+        assert!(host.write(end(X))); // push 4
+        assert!(!host.write(gesture_value(X, 0.0))); // pushes 5, 6, 7
+        assert!(host.write(begin(Y))); // push 8
+        host.take();
+        // both are open, each once: a value alone for each
+        for hash in [X, Y] {
+            assert!(host.write(gesture_value(hash, 0.0)));
+            assert_eq!(
+                host.take(),
+                vec![Wrote::Set(hash, 0.0), Wrote::Value(hash, 0.0)]
+            );
+        }
+        assert_eq!(host.open.capacity(), 2, "no allocation");
+    }
+
+    #[test]
+    fn a_gesture_left_open_by_a_refused_end_lasts_from_one_drain_to_the_next() {
+        // a release whose end the host's list refuses (push 2); the next release, in a later
+        // call, must not begin the gesture a second time
+        let host = Drained::new(&[2]);
+        host.queue(&[gesture_value(X, 0.0)]);
+        assert_eq!(
+            host.drain(),
+            (
+                false,
+                vec![
+                    Wrote::Set(X, 0.0),
+                    Wrote::Gesture(X, BEGIN),
+                    Wrote::Value(X, 0.0)
+                ]
+            )
+        );
+        assert_eq!(host.drain(), (true, vec![]), "the end is not tried again");
+        host.queue(&[gesture_value(X, 0.0)]);
+        assert_eq!(
+            host.drain(),
+            (true, vec![Wrote::Set(X, 0.0), Wrote::Value(X, 0.0)]),
+            "the value alone: the host still has the first gesture open"
+        );
+    }
+
+    #[test]
+    fn without_the_record_a_refused_end_is_recorded_nowhere() {
+        let mut host = Host::new(4).refusing(&[2]);
+        assert!(!host.write_with(gesture_value(X, 0.0), false));
+        assert!(host.open.is_empty());
     }
 
     #[test]
