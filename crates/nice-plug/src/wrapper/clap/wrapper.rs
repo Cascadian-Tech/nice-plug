@@ -1184,29 +1184,23 @@ impl<P: ClapPlugin> Wrapper<P> {
                 clap_call! { out=>try_push(out, &event.header) }
             }
         };
-        // The gestures written as begun and not yet as ended, as the host has them (what each
-        // event writes, and what it records, is `param_out::write`). Only a drain takes this
-        // borrow, and CLAP runs `process()` and `flush()` one at a time; should a host run two at
-        // once, the second finds it taken and writes as if no gesture were open (no panic, no
-        // wait).
-        let mut open = self.open_output_gestures.try_borrow_mut().ok();
-        while let Some(change) = self.output_parameter_events.pop() {
-            let push_successful = super::param_out::write(
-                change,
-                open.as_deref_mut(),
-                |param_hash, clap_plain_value| {
-                    self.update_plain_value_by_hash(
-                        param_hash,
-                        ClapParamUpdate::PlainValueSet(clap_plain_value),
-                        sample_rate,
-                    );
-                },
-                push_gesture,
-                push_value,
-            );
+        // What each queued event writes, and the record of the gestures written as begun and not
+        // yet as ended, are `param_out`'s (tested there, without a host).
+        let push_successful = super::param_out::drain(
+            &self.output_parameter_events,
+            &self.open_output_gestures,
+            |param_hash, clap_plain_value| {
+                self.update_plain_value_by_hash(
+                    param_hash,
+                    ClapParamUpdate::PlainValueSet(clap_plain_value),
+                    sample_rate,
+                );
+            },
+            push_gesture,
+            push_value,
+        );
 
-            crate::nice_debug_assert!(push_successful);
-        }
+        crate::nice_debug_assert!(push_successful);
     }
 
     /// Handle an incoming CLAP event. The sample index is provided to support block splitting for

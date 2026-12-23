@@ -4,9 +4,39 @@
 //!
 //! [`Wrapper::handle_out_events()`]: super::wrapper::Wrapper::handle_out_events
 
+use atomic_refcell::AtomicRefCell;
 use clap_sys::events::{CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END};
+use crossbeam::queue::ArrayQueue;
 
 use super::wrapper::OutputParamEvent;
+
+/// Write every queued event to the host, in the queue's order ([`write()`] for each), and say
+/// whether the host's list took everything that was written. The queue is emptied either way.
+///
+/// `open` is the wrapper's record of the gestures written as begun and not yet as ended. Only a
+/// drain takes it, and CLAP runs `process()` and `flush()` one at a time; should a host run two
+/// at once, the second finds the record taken and writes as if no gesture were open -- it does
+/// not wait and does not panic.
+pub(super) fn drain(
+    queue: &ArrayQueue<OutputParamEvent>,
+    open: &AtomicRefCell<Vec<u32>>,
+    mut set_value: impl FnMut(u32, f64),
+    mut push_gesture: impl FnMut(u32, u16) -> bool,
+    mut push_value: impl FnMut(u32, f64) -> bool,
+) -> bool {
+    let mut open = open.try_borrow_mut().ok();
+    let mut all_taken = true;
+    while let Some(change) = queue.pop() {
+        all_taken &= write(
+            change,
+            open.as_deref_mut(),
+            &mut set_value,
+            &mut push_gesture,
+            &mut push_value,
+        );
+    }
+    all_taken
+}
 
 /// Write one queued event to the host.
 ///
@@ -28,7 +58,7 @@ use super::wrapper::OutputParamEvent;
 /// is still written, bare).
 ///
 /// Returns whether the host's list took everything that was written.
-pub(super) fn write(
+fn write(
     change: OutputParamEvent,
     open: Option<&mut Vec<u32>>,
     mut set_value: impl FnMut(u32, f64),
@@ -324,6 +354,143 @@ mod tests {
         }
         assert!(host.open.len() <= room);
         assert_eq!(host.open.capacity(), room, "no allocation");
+    }
+
+    /// A host for [`drain()`]: the queue and the record as the wrapper holds them.
+    struct Drained {
+        queue: ArrayQueue<OutputParamEvent>,
+        open: AtomicRefCell<Vec<u32>>,
+        wrote: RefCell<Vec<Wrote>>,
+        pushes: Cell<usize>,
+        refuse: Vec<usize>,
+    }
+
+    impl Drained {
+        fn new(refuse: &[usize]) -> Drained {
+            Drained {
+                queue: ArrayQueue::new(16),
+                open: AtomicRefCell::new(Vec::with_capacity(4)),
+                wrote: RefCell::new(Vec::new()),
+                pushes: Cell::new(0),
+                refuse: refuse.to_vec(),
+            }
+        }
+
+        fn queue(&self, events: &[OutputParamEvent]) {
+            for event in events {
+                assert!(self.queue.push(event.clone()).is_ok());
+            }
+        }
+
+        /// One drain: whether everything was taken, and what was written.
+        fn drain(&self) -> (bool, Vec<Wrote>) {
+            let took = || {
+                let n = self.pushes.get();
+                self.pushes.set(n + 1);
+                !self.refuse.contains(&n)
+            };
+            let all_taken = drain(
+                &self.queue,
+                &self.open,
+                |hash, value| self.wrote.borrow_mut().push(Wrote::Set(hash, value)),
+                |hash, type_| {
+                    let took = took();
+                    if took {
+                        self.wrote.borrow_mut().push(Wrote::Gesture(hash, type_));
+                    }
+                    took
+                },
+                |hash, value| {
+                    let took = took();
+                    if took {
+                        self.wrote.borrow_mut().push(Wrote::Value(hash, value));
+                    }
+                    took
+                },
+            );
+            assert!(self.queue.is_empty(), "a drain empties the queue");
+            (all_taken, std::mem::take(&mut *self.wrote.borrow_mut()))
+        }
+    }
+
+    #[test]
+    fn a_drain_writes_the_queue_in_its_order() {
+        let host = Drained::new(&[]);
+        host.queue(&[gesture_value(X, 0.0), set(Y, 1.0), gesture_value(Y, 0.0)]);
+        let mut want = triple(X, 0.0);
+        want.extend([Wrote::Set(Y, 1.0), Wrote::Value(Y, 1.0)]);
+        want.extend(triple(Y, 0.0));
+        assert_eq!(host.drain(), (true, want));
+        assert_eq!(host.drain(), (true, vec![]), "an empty queue: nothing");
+    }
+
+    #[test]
+    fn the_record_of_open_gestures_lasts_from_one_drain_to_the_next() {
+        // an editor begins a gesture; a later call's drain finds the plugin's own change of the
+        // same parameter; the editor ends its gesture in a third
+        let host = Drained::new(&[]);
+        host.queue(&[begin(X)]);
+        assert_eq!(host.drain(), (true, vec![Wrote::Gesture(X, BEGIN)]));
+        host.queue(&[gesture_value(X, 0.0)]);
+        assert_eq!(
+            host.drain(),
+            (true, vec![Wrote::Set(X, 0.0), Wrote::Value(X, 0.0)]),
+            "the value alone, inside the editor's gesture"
+        );
+        host.queue(&[set(X, 1.0), end(X)]);
+        assert_eq!(
+            host.drain(),
+            (
+                true,
+                vec![
+                    Wrote::Set(X, 1.0),
+                    Wrote::Value(X, 1.0),
+                    Wrote::Gesture(X, END)
+                ]
+            )
+        );
+        host.queue(&[gesture_value(X, 0.0)]);
+        assert_eq!(
+            host.drain(),
+            (true, triple(X, 0.0)),
+            "a whole gesture again"
+        );
+        assert!(host.open.borrow().is_empty());
+        assert_eq!(host.open.borrow().capacity(), 4, "the room it was given");
+    }
+
+    #[test]
+    fn a_drain_that_cannot_take_the_record_writes_as_if_no_gesture_were_open() {
+        let host = Drained::new(&[]);
+        host.queue(&[begin(X)]);
+        host.drain();
+        host.queue(&[gesture_value(X, 0.0)]);
+        // another drain holds the record (a host running two at once, against CLAP's contract)
+        let held = host.open.borrow_mut();
+        let (all_taken, wrote) = host.drain();
+        drop(held);
+        assert!(all_taken);
+        assert_eq!(wrote, triple(X, 0.0), "no wait, no panic: a whole gesture");
+        assert_eq!(*host.open.borrow(), vec![X], "and the record is as it was");
+    }
+
+    #[test]
+    fn a_drain_says_when_the_hosts_list_refused_something_and_still_empties_the_queue() {
+        // the second push is refused: the first gesture's value
+        let host = Drained::new(&[1]);
+        host.queue(&[gesture_value(X, 0.0), gesture_value(Y, 0.0)]);
+        let (all_taken, wrote) = host.drain();
+        assert!(!all_taken);
+        let mut want = vec![
+            Wrote::Set(X, 0.0),
+            Wrote::Gesture(X, BEGIN),
+            Wrote::Gesture(X, END),
+        ];
+        want.extend(triple(Y, 0.0));
+        assert_eq!(
+            wrote, want,
+            "the events after the refusal are still written"
+        );
     }
 
     #[test]
