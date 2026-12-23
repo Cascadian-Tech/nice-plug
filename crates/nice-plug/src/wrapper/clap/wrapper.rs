@@ -2,16 +2,16 @@ use atomic_refcell::{AtomicRefCell, AtomicRefMut};
 use clap_sys::events::{
     CLAP_CORE_EVENT_SPACE_ID, CLAP_EVENT_IS_LIVE, CLAP_EVENT_MIDI, CLAP_EVENT_MIDI_SYSEX,
     CLAP_EVENT_NOTE_CHOKE, CLAP_EVENT_NOTE_EXPRESSION, CLAP_EVENT_NOTE_OFF, CLAP_EVENT_NOTE_ON,
-    CLAP_EVENT_PARAM_GESTURE_BEGIN, CLAP_EVENT_PARAM_GESTURE_END, CLAP_EVENT_PARAM_MOD,
-    CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT, CLAP_NOTE_EXPRESSION_BRIGHTNESS,
-    CLAP_NOTE_EXPRESSION_EXPRESSION, CLAP_NOTE_EXPRESSION_PAN, CLAP_NOTE_EXPRESSION_PRESSURE,
-    CLAP_NOTE_EXPRESSION_TUNING, CLAP_NOTE_EXPRESSION_VIBRATO, CLAP_NOTE_EXPRESSION_VOLUME,
-    CLAP_TRANSPORT_HAS_BEATS_TIMELINE, CLAP_TRANSPORT_HAS_SECONDS_TIMELINE,
-    CLAP_TRANSPORT_HAS_TEMPO, CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE,
-    CLAP_TRANSPORT_IS_PLAYING, CLAP_TRANSPORT_IS_RECORDING, CLAP_TRANSPORT_IS_WITHIN_PRE_ROLL,
-    clap_event_header, clap_event_midi, clap_event_midi_sysex, clap_event_note,
-    clap_event_note_expression, clap_event_param_gesture, clap_event_param_mod,
-    clap_event_param_value, clap_event_transport, clap_input_events, clap_output_events,
+    CLAP_EVENT_PARAM_MOD, CLAP_EVENT_PARAM_VALUE, CLAP_EVENT_TRANSPORT,
+    CLAP_NOTE_EXPRESSION_BRIGHTNESS, CLAP_NOTE_EXPRESSION_EXPRESSION, CLAP_NOTE_EXPRESSION_PAN,
+    CLAP_NOTE_EXPRESSION_PRESSURE, CLAP_NOTE_EXPRESSION_TUNING, CLAP_NOTE_EXPRESSION_VIBRATO,
+    CLAP_NOTE_EXPRESSION_VOLUME, CLAP_TRANSPORT_HAS_BEATS_TIMELINE,
+    CLAP_TRANSPORT_HAS_SECONDS_TIMELINE, CLAP_TRANSPORT_HAS_TEMPO,
+    CLAP_TRANSPORT_HAS_TIME_SIGNATURE, CLAP_TRANSPORT_IS_LOOP_ACTIVE, CLAP_TRANSPORT_IS_PLAYING,
+    CLAP_TRANSPORT_IS_RECORDING, CLAP_TRANSPORT_IS_WITHIN_PRE_ROLL, clap_event_header,
+    clap_event_midi, clap_event_midi_sysex, clap_event_note, clap_event_note_expression,
+    clap_event_param_gesture, clap_event_param_mod, clap_event_param_value, clap_event_transport,
+    clap_input_events, clap_output_events,
 };
 use clap_sys::ext::audio_ports::{
     CLAP_AUDIO_PORT_IS_MAIN, CLAP_EXT_AUDIO_PORTS, CLAP_PORT_MONO, CLAP_PORT_STEREO,
@@ -248,6 +248,11 @@ pub struct Wrapper<P: ClapPlugin> {
     ///      even if it does then that should still not be a problem because the host also reads it
     ///      in the same order, right?
     output_parameter_events: ArrayQueue<OutputParamEvent>,
+    /// The parameters whose gesture [`Self::handle_out_events()`] has written a begin for and no
+    /// end yet, by hash: what an [`OutputParamEvent::GestureValue`] asks before it begins a
+    /// gesture of its own. Room for every parameter is reserved when the wrapper is made, so the
+    /// drain never allocates; only the drain reads or writes it.
+    open_output_gestures: AtomicRefCell<Vec<u32>>,
 
     host_thread_check: AtomicRefCell<Option<ClapPtr<clap_host_thread_check>>>,
 
@@ -346,6 +351,17 @@ pub enum OutputParamEvent {
     /// Begin an automation gesture. This must always be sent after sending one or more [`SetValue`]
     /// events.
     EndGesture { param_hash: u32 },
+    /// A change of a parameter's value that is one complete gesture of the plugin's own
+    /// ([`ProcessContext::queue_parameter_gesture()`]): written to the host as a gesture begin, the
+    /// value and a gesture end, in that order and at one time -- or as the value alone while a
+    /// gesture on the same parameter is open (its [`BeginGesture`] written, its [`EndGesture`] not
+    /// yet). One queued event, so the three are never queued in part.
+    GestureValue {
+        /// The internal hash for the parameter.
+        param_hash: u32,
+        /// The 'plain' value as reported to CLAP, as in [`SetValue`].
+        clap_plain_value: f64,
+    },
 }
 
 /// Because CLAP has this [`clap_host::request_host_callback()`] function, we don't need to use
@@ -517,10 +533,11 @@ impl<P: ClapPlugin> Wrapper<P> {
                 (id, hash, ptr, group)
             })
             .collect();
-        let param_hashes = param_id_hashes_ptrs_groups
+        let param_hashes: Vec<u32> = param_id_hashes_ptrs_groups
             .iter()
             .map(|(_, hash, _, _)| *hash)
             .collect();
+        let open_gestures_room = param_hashes.len();
         let param_by_hash = param_id_hashes_ptrs_groups
             .iter()
             .map(|(_, hash, ptr, _)| (*hash, *ptr))
@@ -708,6 +725,7 @@ impl<P: ClapPlugin> Wrapper<P> {
             param_ptr_to_hash,
             poly_mod_ids_by_hash,
             output_parameter_events: ArrayQueue::new(OUTPUT_EVENT_QUEUE_CAPACITY),
+            open_output_gestures: AtomicRefCell::new(Vec::with_capacity(open_gestures_room)),
 
             host_thread_check: AtomicRefCell::new(None),
 
@@ -902,23 +920,46 @@ impl<P: ClapPlugin> Wrapper<P> {
     /// this plugin's parameters, or the queue is full. The step count is read from the wrapper's
     /// own entry for the parameter, never through the caller's pointer.
     pub fn queue_parameter_value_from_process(&self, param: ParamPtr, normalized: f32) -> bool {
-        if !normalized.is_finite() {
-            return false;
-        }
-        let Some(&param_hash) = self.param_ptr_to_hash.get(&param) else {
+        let Some((param_hash, clap_plain_value)) = self.own_plain_value(param, normalized) else {
             return false;
         };
-        let Some(own_ptr) = self.param_by_hash.get(&param_hash) else {
-            return false;
-        };
-        let clap_plain_value =
-            normalized.clamp(0.0, 1.0) as f64 * unsafe { own_ptr.step_count() }.unwrap_or(1) as f64;
         self.output_parameter_events
             .push(OutputParamEvent::SetValue {
                 param_hash,
                 clap_plain_value,
             })
             .is_ok()
+    }
+
+    /// As [`Self::queue_parameter_value_from_process()`], for
+    /// [`ProcessContext::queue_parameter_gesture()`]: one [`OutputParamEvent::GestureValue`],
+    /// which the drain writes as a gesture begin, the value and a gesture end. Refused in the same
+    /// cases, and no flush is requested, for the same reason.
+    pub fn queue_parameter_gesture_from_process(&self, param: ParamPtr, normalized: f32) -> bool {
+        let Some((param_hash, clap_plain_value)) = self.own_plain_value(param, normalized) else {
+            return false;
+        };
+        self.output_parameter_events
+            .push(OutputParamEvent::GestureValue {
+                param_hash,
+                clap_plain_value,
+            })
+            .is_ok()
+    }
+
+    /// The hash and the CLAP plain value for a change of one of this plugin's own parameters to
+    /// `normalized` (clamped to `[0, 1]`), or `None` when `normalized` is not finite or `param` is
+    /// not one of this plugin's parameters. The step count is read from the wrapper's own entry
+    /// for the parameter, never through the caller's pointer.
+    fn own_plain_value(&self, param: ParamPtr, normalized: f32) -> Option<(u32, f64)> {
+        if !normalized.is_finite() {
+            return None;
+        }
+        let &param_hash = self.param_ptr_to_hash.get(&param)?;
+        let own_ptr = self.param_by_hash.get(&param_hash)?;
+        let clap_plain_value =
+            normalized.clamp(0.0, 1.0) as f64 * unsafe { own_ptr.step_count() }.unwrap_or(1) as f64;
+        Some((param_hash, clap_plain_value))
     }
 
     /// Convenience function for setting a value for a parameter as triggered by a CLAP parameter
@@ -1104,72 +1145,65 @@ impl<P: ClapPlugin> Wrapper<P> {
         // We'll always write these events to the first sample, so even when we add note output we
         // shouldn't have to think about interleaving events here
         let sample_rate = self.current_buffer_config.load().map(|c| c.sample_rate);
-        while let Some(change) = self.output_parameter_events.pop() {
-            let push_successful = match change {
-                OutputParamEvent::BeginGesture { param_hash } => {
-                    let event = clap_event_param_gesture {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_param_gesture>() as u32,
-                            time: current_sample_idx as u32,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_PARAM_GESTURE_BEGIN,
-                            flags: CLAP_EVENT_IS_LIVE,
-                        },
-                        param_id: param_hash,
-                    };
+        let time = current_sample_idx as u32;
+        let push_gesture = |param_hash: u32, type_: u16| -> bool {
+            let event = clap_event_param_gesture {
+                header: clap_event_header {
+                    size: mem::size_of::<clap_event_param_gesture>() as u32,
+                    time,
+                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                    type_,
+                    flags: CLAP_EVENT_IS_LIVE,
+                },
+                param_id: param_hash,
+            };
 
-                    unsafe {
-                        clap_call! { out=>try_push(out, &event.header) }
-                    }
-                }
-                OutputParamEvent::SetValue {
-                    param_hash,
-                    clap_plain_value,
-                } => {
+            unsafe {
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+        };
+        let push_value = |param_hash: u32, clap_plain_value: f64| -> bool {
+            let event = clap_event_param_value {
+                header: clap_event_header {
+                    size: mem::size_of::<clap_event_param_value>() as u32,
+                    time,
+                    space_id: CLAP_CORE_EVENT_SPACE_ID,
+                    type_: CLAP_EVENT_PARAM_VALUE,
+                    flags: CLAP_EVENT_IS_LIVE,
+                },
+                param_id: param_hash,
+                cookie: std::ptr::null_mut(),
+                port_index: -1,
+                note_id: -1,
+                channel: -1,
+                key: -1,
+                value: clap_plain_value,
+            };
+
+            unsafe {
+                clap_call! { out=>try_push(out, &event.header) }
+            }
+        };
+        // The gestures written as begun and not yet as ended, as the host has them (what each
+        // event writes, and what it records, is `param_out::write`). Only a drain takes this
+        // borrow, and CLAP runs `process()` and `flush()` one at a time; should a host run two at
+        // once, the second finds it taken and writes as if no gesture were open (no panic, no
+        // wait).
+        let mut open = self.open_output_gestures.try_borrow_mut().ok();
+        while let Some(change) = self.output_parameter_events.pop() {
+            let push_successful = super::param_out::write(
+                change,
+                open.as_deref_mut(),
+                |param_hash, clap_plain_value| {
                     self.update_plain_value_by_hash(
                         param_hash,
                         ClapParamUpdate::PlainValueSet(clap_plain_value),
                         sample_rate,
                     );
-
-                    let event = clap_event_param_value {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_param_value>() as u32,
-                            time: current_sample_idx as u32,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_PARAM_VALUE,
-                            flags: CLAP_EVENT_IS_LIVE,
-                        },
-                        param_id: param_hash,
-                        cookie: std::ptr::null_mut(),
-                        port_index: -1,
-                        note_id: -1,
-                        channel: -1,
-                        key: -1,
-                        value: clap_plain_value,
-                    };
-
-                    unsafe {
-                        clap_call! { out=>try_push(out, &event.header) }
-                    }
-                }
-                OutputParamEvent::EndGesture { param_hash } => {
-                    let event = clap_event_param_gesture {
-                        header: clap_event_header {
-                            size: mem::size_of::<clap_event_param_gesture>() as u32,
-                            time: current_sample_idx as u32,
-                            space_id: CLAP_CORE_EVENT_SPACE_ID,
-                            type_: CLAP_EVENT_PARAM_GESTURE_END,
-                            flags: CLAP_EVENT_IS_LIVE,
-                        },
-                        param_id: param_hash,
-                    };
-
-                    unsafe {
-                        clap_call! { out=>try_push(out, &event.header) }
-                    }
-                }
-            };
+                },
+                push_gesture,
+                push_value,
+            );
 
             crate::nice_debug_assert!(push_successful);
         }

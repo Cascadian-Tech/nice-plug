@@ -535,6 +535,13 @@ impl<P: ClapPlugin> ProcessContext<P> for WrapperProcessContext<'_, P> {
                 .wrapper
                 .queue_parameter_value_from_process(param, normalized)
     }
+
+    fn queue_parameter_gesture(&self, param: ParamPtr, normalized: f32) -> bool {
+        self.accepts_parameter_value()
+            && self
+                .wrapper
+                .queue_parameter_gesture_from_process(param, normalized)
+    }
 }
 
 #[cfg(feature = "editor")]

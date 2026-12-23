@@ -125,6 +125,23 @@ pub trait ProcessContext<P: Plugin> {
         false
     }
 
+    /// As [`Self::queue_parameter_value()`], with the change marked for the host as ONE COMPLETE
+    /// GESTURE: a gesture begin, the value and a gesture end, in that order and at one time,
+    /// written from one queued event, so the three are never queued in part. For a change the
+    /// plugin makes that stands for a finished action -- the release of a button the host
+    /// pressed -- where a host that is given a bare value has to guess when the adjustment
+    /// ended.
+    ///
+    /// When a gesture on the same parameter is open at that moment (an editor began one through
+    /// `GuiContext` and has not ended it), the value is written alone, inside that gesture: a
+    /// gesture is never begun twice, and never ended by another's end.
+    ///
+    /// Refused, with nothing queued, in the same cases as [`Self::queue_parameter_value()`], and
+    /// realtime-safe in the same way.
+    fn queue_parameter_gesture(&self, _param: ParamPtr, _normalized: f32) -> bool {
+        false
+    }
+
     // TODO: Add this, this works similar to [GuiContext::set_parameter] but it adds the parameter
     //       change to a queue (or directly to the VST3 plugin's parameter output queues) instead of
     //       using main thread host automation (and all the locks involved there).
