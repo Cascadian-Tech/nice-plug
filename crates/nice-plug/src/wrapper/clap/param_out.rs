@@ -109,10 +109,10 @@ fn write(
             let begun = push_gesture(param_hash, CLAP_EVENT_PARAM_GESTURE_BEGIN);
             let valued = push_value(param_hash, clap_plain_value);
             let ended = !begun || push_gesture(param_hash, CLAP_EVENT_PARAM_GESTURE_END);
-            // the list took the begin and refused the end: the host has this gesture open
+            // the list took the begin and refused the end: the host has this gesture open (the
+            // record does not hold it yet, or the value would have gone alone above)
             if !ended
                 && let Some(open) = open
-                && !open.contains(&param_hash)
                 && open.len() < open.capacity()
             {
                 open.push(param_hash);
@@ -411,6 +411,17 @@ mod tests {
             );
         }
         assert_eq!(host.open.capacity(), 2, "no allocation");
+    }
+
+    #[test]
+    fn a_gesture_left_open_by_a_refused_end_never_grows_the_record_past_its_room() {
+        // room for one, taken by an editor's gesture on Y; X's end is refused (push 3)
+        let mut host = Host::new(1).refusing(&[3]);
+        let room = host.open.capacity();
+        assert!(host.write(begin(Y)));
+        assert!(!host.write(gesture_value(X, 0.0)));
+        assert_eq!(host.open, vec![Y], "no room: X is not held");
+        assert_eq!(host.open.capacity(), room, "no allocation");
     }
 
     #[test]
