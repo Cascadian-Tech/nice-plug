@@ -343,6 +343,24 @@ mod tests {
     }
 
     #[test]
+    fn a_parameter_begun_again_is_held_once_and_leaves_room_for_the_others() {
+        let mut host = Host::new(2);
+        assert!(host.write(begin(X)));
+        assert!(host.write(begin(X)));
+        assert_eq!(host.open, vec![X], "once, with room to spare");
+        // so the room a second entry would have taken is there for another parameter's gesture
+        assert!(host.write(begin(Y)));
+        assert_eq!(host.open, vec![X, Y]);
+        host.take();
+        assert!(host.write(gesture_value(Y, 0.0)));
+        assert_eq!(
+            host.take(),
+            vec![Wrote::Set(Y, 0.0), Wrote::Value(Y, 0.0)],
+            "inside Y's open gesture"
+        );
+    }
+
+    #[test]
     fn the_record_never_grows_past_its_room_and_holds_a_parameter_once() {
         let mut host = Host::new(1);
         let room = host.open.capacity();
