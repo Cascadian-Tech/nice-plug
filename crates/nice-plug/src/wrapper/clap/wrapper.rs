@@ -353,9 +353,10 @@ pub enum OutputParamEvent {
     EndGesture { param_hash: u32 },
     /// A change of a parameter's value that is one complete gesture of the plugin's own
     /// ([`ProcessContext::queue_parameter_gesture()`]): written to the host as a gesture begin, the
-    /// value and a gesture end, in that order and at one time -- or as the value alone while a
-    /// gesture on the same parameter is open (its [`BeginGesture`] written, its [`EndGesture`] not
-    /// yet). One queued event, so the three are never queued in part.
+    /// value and a gesture end, in that order and at one time -- or as the value alone while the
+    /// host has a gesture on the same parameter as begun: a [`BeginGesture`] its list took with no
+    /// [`EndGesture`] taken since, or an earlier `GestureValue` whose begin its list took and
+    /// whose end it refused. One queued event, so the three are never queued in part.
     GestureValue {
         /// The internal hash for the parameter.
         param_hash: u32,
