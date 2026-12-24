@@ -598,7 +598,10 @@ mod tests {
         host.queue(&[begin(X)]);
         host.drain();
         host.queue(&[gesture_value(X, 0.0)]);
-        // another drain holds the record (a host running two at once, against CLAP's contract)
+        // another drain holds the record (a host running two at once, against CLAP's contract).
+        // What is written then is this fallback's choice, pinned so that it stays a choice: no
+        // wait and no panic on the audio thread, at the price of a begin for a gesture the
+        // record, could it be read, would show as open
         let held = host.open.borrow_mut();
         let (all_taken, wrote) = host.drain();
         drop(held);

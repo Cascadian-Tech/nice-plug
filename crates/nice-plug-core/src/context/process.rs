@@ -112,9 +112,10 @@ pub trait ProcessContext<P: Plugin> {
     ///
     /// - this `process()` call is not the FIRST piece of the host's call
     ///   ([`Plugin::SAMPLE_ACCURATE_AUTOMATION`][crate::plugin::Plugin::SAMPLE_ACCURATE_AUTOMATION]
-    ///   splits a host call at every parameter event): a plugin's own change is never made
-    ///   between two pieces of one host call, so a caller that is refused asks again in a later
-    ///   call;
+    ///   splits a host call at every parameter event): a plugin's own change is taken in a host
+    ///   call's first piece only, and is made -- the parameter set, the host told, at the call's
+    ///   first frame -- when that piece is done, before any later piece runs. It is never taken
+    ///   in a later piece, so a caller that is refused asks again in a later call;
     /// - the host's call has no frames, or the host gave it no output event list;
     /// - `normalized` is not finite, or `param` is not one of this plugin's parameters;
     /// - the wrapper's queue of outgoing parameter events is full.
@@ -132,9 +133,12 @@ pub trait ProcessContext<P: Plugin> {
     /// pressed -- where a host that is given a bare value has to guess when the adjustment
     /// ended.
     ///
-    /// When a gesture on the same parameter is open at that moment (an editor began one through
-    /// `GuiContext` and has not ended it), the value is written alone, inside that gesture: a
-    /// gesture is never begun twice, and never ended by another's end.
+    /// When the host has a gesture on the same parameter as begun at that moment (an editor began
+    /// one through `GuiContext` and has not ended it, or the host's list took the begin of an
+    /// earlier such change and refused its end), the value is written alone, inside that
+    /// gesture: this change never begins a gesture the host already has as begun, and never ends
+    /// one with an end that is not its own. What the wrapper knows of the host's gestures is what
+    /// the host's list took from it.
     ///
     /// Refused, with nothing queued, in the same cases as [`Self::queue_parameter_value()`], and
     /// realtime-safe in the same way.
