@@ -106,9 +106,10 @@ impl<P: ClapPlugin> ActivateContext<P> for WrapperActivateContext<'_, P> {
 
 impl<P: ClapPlugin> WrapperProcessContext<'_, P> {
     /// Whether a plugin-made parameter change may be queued from this `process()` call: only in
-    /// the first piece of a host call that has frames and an output event list, so that the change
-    /// is never made between two pieces of one host call and its event's time (the piece's first
-    /// frame, 0) lies inside the host's block.
+    /// the first piece of a host call that has frames and an output event list. The change is then
+    /// made when that first piece is done -- before any later piece of the call runs, and never
+    /// after a later one -- and its event's time (the piece's first frame, 0) lies inside the
+    /// host's block.
     fn accepts_parameter_value(&self) -> bool {
         self.current_sample_idx == 0 && self.total_buffer_len > 0 && !self.host_out_events.is_null()
     }

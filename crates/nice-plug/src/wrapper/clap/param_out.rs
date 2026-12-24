@@ -375,6 +375,46 @@ mod tests {
         assert_eq!(host.take(), triple(X, 0.0));
     }
 
+    /// What an EDITOR's gesture does to a gesture a refused end left open (the reviews of KEEP's
+    /// use of this named it in every round): the editor's begin is written as ever, so the host
+    /// is given a second begin for X. Only an end the host TAKES closes the gesture in the
+    /// record: after it a gesture value is whole again; when the host refuses the editor's end
+    /// too, X stays recorded and a gesture value is still the value alone.
+    #[test]
+    fn an_editors_gesture_on_one_left_open_begins_it_again_and_only_a_taken_end_closes_it() {
+        for (refuse, taken) in [(vec![2], true), (vec![2, 5], false)] {
+            let mut host = Host::new(4).refusing(&refuse);
+            // pushes 0, 1, 2: the end refused, X left open
+            assert!(!host.write(gesture_value(X, 0.0)));
+            host.take();
+            assert_eq!(host.open, vec![X]);
+            // pushes 3, 4, 5: the editor's begin, value and end
+            assert!(host.write(begin(X)));
+            assert!(host.write(set(X, 1.0)));
+            assert_eq!(host.write(end(X)), taken);
+            let mut wrote = vec![
+                Wrote::Gesture(X, BEGIN),
+                Wrote::Set(X, 1.0),
+                Wrote::Value(X, 1.0),
+            ];
+            if taken {
+                wrote.push(Wrote::Gesture(X, END));
+            }
+            assert_eq!(host.take(), wrote, "a second begin for X reaches the host");
+            assert_eq!(host.open, if taken { vec![] } else { vec![X] }, "held once");
+            assert!(host.write(gesture_value(X, 0.0)));
+            assert_eq!(
+                host.take(),
+                if taken {
+                    triple(X, 0.0)
+                } else {
+                    vec![Wrote::Set(X, 0.0), Wrote::Value(X, 0.0)]
+                },
+                "the editor's end taken: {taken}"
+            );
+        }
+    }
+
     #[test]
     fn only_a_begin_the_host_took_and_an_end_it_refused_leave_a_gesture_values_gesture_open() {
         // the begin refused: nothing is begun at the host, so the next is a whole gesture
